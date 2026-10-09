@@ -16,19 +16,30 @@ class DataLoader:
         self._connect()
 
     @staticmethod
-    def _retry_google_request(action, description, attempts=5):
-        """Run an idempotent Google API request with bounded exponential backoff."""
+    def _retry_google_request(action, description, attempts=7):
+        """Run an idempotent Google API request with bounded exponential backoff and 429 quota handling."""
         for attempt in range(1, attempts + 1):
             try:
                 return action()
             except Exception as exc:
                 if attempt == attempts:
                     raise
-                delay = min(2 ** (attempt - 1), 20) + random.uniform(0, 0.5)
-                print(
-                    f"   ⚠️ {description} failed (attempt {attempt}/{attempts}): {exc}. "
-                    f"Retrying in {delay:.1f}s..."
-                )
+                exc_str = str(exc)
+                is_rate_limit = "429" in exc_str or "Quota exceeded" in exc_str or "RESOURCE_EXHAUSTED" in exc_str
+                if is_rate_limit:
+                    # Google Sheets Write limit is 60 requests per minute per user/project.
+                    # When exhausted, back off for a full cooldown period (40s - 65s) plus jitter.
+                    delay = random.uniform(40.0, 65.0)
+                    print(
+                        f"   ⚠️ {description} hit rate limit / 429 quota (attempt {attempt}/{attempts}). "
+                        f"Waiting {delay:.1f}s for quota window to reset..."
+                    )
+                else:
+                    delay = min(2 ** (attempt - 1), 20) + random.uniform(0.5, 1.5)
+                    print(
+                        f"   ⚠️ {description} failed (attempt {attempt}/{attempts}): {exc}. "
+                        f"Retrying in {delay:.1f}s..."
+                    )
                 time.sleep(delay)
 
     def _get_drive_service(self, creds_dict=None):
@@ -324,14 +335,11 @@ class DataLoader:
             # Clear existing content
             worksheet.clear()
             
-            # Keep each request small enough for Google Sheets' payload and
-            # processing limits.  A row-count-only limit is unsafe because a
-            # wide worksheet can still create a multi-megabyte request.
-            # 20k cells is comfortably below Google's typical ~2 MB payload
-            # guidance for normal Sheet values, while avoiding hundreds of
-            # tiny requests for a wide GEL export.
-            max_cells_per_batch = 20_000
-            batch_size = max(1, min(1_000, max_cells_per_batch // max(1, len(headers))))
+            # Keep each request appropriately sized for Google Sheets payload limits
+            # while minimizing the number of HTTP requests to respect the 60 write req/min quota.
+            # 50k cells / up to 3,000 rows reduces batch counts by ~3-4x.
+            max_cells_per_batch = 50_000
+            batch_size = max(1, min(3_000, max_cells_per_batch // max(1, len(headers))))
             total_rows = len(rows)
 
             total_batches = max(1, math.ceil(total_rows / batch_size))
@@ -356,7 +364,7 @@ class DataLoader:
                 )
                 print(f"   ✅ Batch {batch_number}/{total_batches} uploaded ({end_idx - start_idx} rows)")
                 if batch_number < total_batches:
-                    time.sleep(0.25)
+                    time.sleep(1.1)  # Safe rate limit (~50-54 req/min, comfortably under Google's 60 req/min quota)
             
             print(f"✅ Successfully uploaded {total_rows} rows to {worksheet_name}.")
             
@@ -519,8 +527,8 @@ class DataLoader:
             
             # Append in bounded, retryable ranges. Retrying a fixed range is
             # idempotent and cannot duplicate rows after an uncertain response.
-            max_cells_per_batch = 20_000
-            batch_size = max(1, min(1_000, max_cells_per_batch // max(1, len(existing_headers))))
+            max_cells_per_batch = 50_000
+            batch_size = max(1, min(3_000, max_cells_per_batch // max(1, len(existing_headers))))
             total_batches = math.ceil(len(new_rows) / batch_size)
             for batch_number, start_idx in enumerate(range(0, len(new_rows), batch_size), start=1):
                 batch = new_rows[start_idx:start_idx + batch_size]
@@ -533,7 +541,7 @@ class DataLoader:
                 )
                 print(f"   ✅ Append batch {batch_number}/{total_batches} uploaded ({len(batch)} rows)")
                 if batch_number < total_batches:
-                    time.sleep(0.25)
+                    time.sleep(1.1)  # Safe rate limit under 60 req/min
             print(f"✅ Successfully appended {len(new_rows)} rows to {worksheet_name}.")
             
         except Exception as e:
