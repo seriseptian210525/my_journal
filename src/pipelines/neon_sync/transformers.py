@@ -336,11 +336,18 @@ def calculate_warranty_coverage(df, asset_df=None, mapping_df=None, skip_sequenc
           6. warranty_type == INSURANCE → INSURANCE
           7. Else → NOT_COVERED
         """
-        # 0. Strict delivery_date check
+        # 0. Factual INSURANCE check:
+        # Validate INSURANCE based on part_usage table column warranty == 'INSURANCE'
+        # (mapped to warranty_status), prioritizing actual field registration over Mappings 'Warranty Type'.
+        ws = str(row.get('warranty_status', '')).strip().upper()
+        if ws == 'INSURANCE':
+            return 'INSURANCE'
+
+        # 1. Strict delivery_date check
         if row.get('missing_delivery_date', False):
             return 'INVALID_WARRANTY (NO_DELIVERY_DATE)'
         
-        # 1. Parse covered_for and check semantic match
+        # 2. Parse covered_for and check semantic match
         covered_for_raw = str(row.get('covered_for', '')).strip().upper()
         covered_list = [c.strip() for c in covered_for_raw.split(',') if c.strip()]
         customer_category = str(row.get('customer_category', '')).strip().upper()
