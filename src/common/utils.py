@@ -3,7 +3,6 @@ import numpy as np
 import re
 import random
 from datetime import datetime, timedelta
-from snowflake import SnowflakeGenerator
 
 class ServiceUtils:
     """
